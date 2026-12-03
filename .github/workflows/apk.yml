@@ -45,8 +45,8 @@ jobs:
           JK_KEY_PASSWORD: ${{ secrets.JK_KEY_PASSWORD }}
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          gradle assembleRelease --no-daemon --stacktrace
-
+          gradle assembleRelease bundleRelease --no-daemon --stacktrace
+          
       - name: APK umbenennen
         run: |
           mkdir -p out
