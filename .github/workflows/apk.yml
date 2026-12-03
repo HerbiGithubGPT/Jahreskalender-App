@@ -1,0 +1,53 @@
+# Baut die Android-App (APK) bei jedem Hochladen auf "main" oder per "Run workflow".
+# Benötigt 4 Secrets (Settings -> Secrets and variables -> Actions):
+#   JK_KEYSTORE_BASE64, JK_KEYSTORE_PASSWORD, JK_KEY_ALIAS, JK_KEY_PASSWORD
+name: Jahreskalender APK bauen
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Signierschlüssel einrichten
+        env:
+          JK_KEYSTORE_BASE64: ${{ secrets.JK_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$JK_KEYSTORE_BASE64" ]; then
+            echo "::error::Secret JK_KEYSTORE_BASE64 fehlt. Bitte die 4 Secrets anlegen (siehe Anleitung)."
+            exit 1
+          fi
+          echo "$JK_KEYSTORE_BASE64" | base64 -d > app/release.jks
+
+      - name: APK bauen
+        env:
+          JK_KEYSTORE_PASSWORD: ${{ secrets.JK_KEYSTORE_PASSWORD }}
+          JK_KEY_ALIAS: ${{ secrets.JK_KEY_ALIAS }}
+          JK_KEY_PASSWORD: ${{ secrets.JK_KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: APK umbenennen
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk out/Jahreskalender.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jahreskalender-APK
+          path: out/Jahreskalender.apk
