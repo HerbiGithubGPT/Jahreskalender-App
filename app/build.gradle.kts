@@ -4,14 +4,14 @@ plugins {
 
 android {
     namespace = "de.jahreskalender.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "de.jahreskalender.app"
         minSdk = 29          // Android 10 und neuer
-        targetSdk = 35
-        versionCode = 1      // bei jedem Update um 1 erhöhen
-        versionName = "1.0"
+        targetSdk = 36   // Google Play verlangt seit 31.08.2026 API 36
+        versionCode = 2      // bei jedem Update um 1 erhöhen
+        versionName = "1.1"
     }
 
     signingConfigs {

@@ -28,6 +28,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+import android.window.OnBackInvokedDispatcher;
 
 import java.io.OutputStream;
 
@@ -122,6 +123,12 @@ public class MainActivity extends Activity {
             }
         });
 
+        // Zurück-Taste ab Android 13 (bei targetSdk 36 wird onBackPressed nicht mehr aufgerufen)
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
+        }
+
         if (savedInstanceState != null) web.restoreState(savedInstanceState);
         else web.loadUrl(START_URL);
     }
@@ -146,6 +153,10 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        handleBack();       // Android 10–12
+    }
+
+    private void handleBack() {
         web.evaluateJavascript("(window.__androidBack ? window.__androidBack() : false)", value -> {
             if (!"true".equals(value)) {
                 if (web.canGoBack()) web.goBack();
