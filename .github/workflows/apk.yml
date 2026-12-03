@@ -1,7 +1,6 @@
-# Baut die Android-App (APK) bei jedem Hochladen auf "main" oder per "Run workflow".
+# Baut die Android-App (APK zum Installieren + AAB für den Play Store) bei jedem Hochladen auf "main" oder per "Run workflow".
 # Benötigt 4 Secrets (Settings -> Secrets and variables -> Actions):
 #   JK_KEYSTORE_BASE64, JK_KEYSTORE_PASSWORD, JK_KEY_ALIAS, JK_KEY_PASSWORD
-# Das Android-SDK ist auf den GitHub-Rechnern bereits installiert.
 name: Jahreskalender APK bauen
 
 on:
@@ -22,7 +21,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v5
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.11.1'
 
       - name: Signierschlüssel einrichten
         env:
@@ -30,10 +29,6 @@ jobs:
         run: |
           if [ -z "$JK_KEYSTORE_BASE64" ]; then
             echo "::error::Secret JK_KEYSTORE_BASE64 fehlt. Bitte die 4 Secrets anlegen (siehe Anleitung)."
-            exit 1
-          fi
-          if [ ! -d app ]; then
-            echo "::error::Ordner 'app' fehlt im Repository. Bitte den Inhalt von Jahreskalender-Android.zip hochladen."
             exit 1
           fi
           echo "$JK_KEYSTORE_BASE64" | base64 -d > app/release.jks
@@ -46,13 +41,19 @@ jobs:
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           gradle assembleRelease bundleRelease --no-daemon --stacktrace
-          
+
       - name: APK umbenennen
         run: |
           mkdir -p out
           cp app/build/outputs/apk/release/app-release.apk out/Jahreskalender.apk
+          cp app/build/outputs/bundle/release/app-release.aab out/Jahreskalender.aab
 
       - uses: actions/upload-artifact@v5
         with:
           name: Jahreskalender-APK
           path: out/Jahreskalender.apk
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Jahreskalender-AAB-PlayStore
+          path: out/Jahreskalender.aab
