@@ -1,0 +1,904 @@
+// ============================================================================
+// app.js – Oberfläche des Jahreskalenders (Web-App / PWA)
+// Daten bleiben nur im Browser (localStorage). Sicherung über "Daten exportieren".
+// ============================================================================
+(function () {
+  'use strict';
+  const C = window.Calc;
+  const APP_VERSION = '1.0.41';
+  const KEY_DATA = 'jk-daten-v1', KEY_FERIEN = 'jk-ferien-v1', KEY_UI = 'jk-ui-v1';
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const PERSON_COLORS = ['#e8743b', '#3b7de8', '#2fa36b', '#a855c7', '#d4a017', '#d6457a', '#1fa3a3', '#7a6a58'];
+  const FERIEN_KURZ = { Winterferien: 'Winter', Osterferien: 'Ostern', Pfingstferien: 'Pfingsten', Sommerferien: 'Sommer', Herbstferien: 'Herbst', Weihnachtsferien: 'Weihnachten' };
+  const DEFAULT_COLORS = { sat: '#d6e4f5', sun: '#8eb4e3', holiday: '#e6b8b7', ferien: '#92d899' };
+  const SHOW_LABELS = { feiertage: 'Fest-, Feier- und Gedenktage', ferien: 'Schulferien', geburtstage: 'Geburtstage', jahreszeiten: 'Jahreszeiten, Sommerzeit',
+    kw: 'Kalenderwochen', mond: 'Mondphasen', termine: 'Termine', abwesenheit: 'Abwesenheit (Urlaub, krank …)' };
+
+  // ---------------------------------------------------------------- Daten
+  // Feiertags-Voreinstellung: bundesweite Feiertage plus die gesetzlichen des Bundeslandes
+  function defaultHolidays(bl) {
+    const base = {}; C.HOLIDAY_KEYS.forEach(k => base[k] = C.HOLIDAY_DEFAULT_FREE.includes(k));
+    return C.holidaysForState(bl, base);
+  }
+  // Alte Versionen haben nur die bundesweiten Feiertage voreingestellt (ohne Bundesland).
+  // Steht die Einstellung noch genau auf diesem alten Stand, wird das Bundesland einmalig ergänzt.
+  function isOldDefault(h) {
+    return C.HOLIDAY_KEYS.every(k => !!h[k] === C.HOLIDAY_DEFAULT_FREE.includes(k));
+  }
+  function newProfile(name) {
+    const hol = defaultHolidays('NW');
+    const show = {}; Object.keys(SHOW_LABELS).forEach(k => show[k] = true);
+    return { id: 'p' + Date.now().toString(36), name: name || 'Mein Kalender', bundesland: 'NW', show, holidays: hol,
+      weekdays: [true, true, true, true, true, false, false], reasons: ['Urlaub', 'Gleittage', 'Sonderurlaub', 'Krank'],
+      title: 'Jahreskalender', legend: ['', ''], colors: Object.assign({}, DEFAULT_COLORS), birthdays: [], termine: [], persons: [] };
+  }
+  function normalize(d) {
+    if (!d || !Array.isArray(d.profiles) || !d.profiles.length) d = { year: new Date().getFullYear(), profiles: [newProfile()] };
+    // Unvollständige oder beschädigte Einträge (z. B. aus einer fremden oder bearbeiteten Datei) aussortieren,
+    // damit die App nicht beim Anzeigen hängen bleibt
+    const isD = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(new Date(s + 'T12:00:00'));
+    const str = s => (s == null ? '' : String(s));
+    d.profiles = d.profiles.filter(p => p && typeof p === 'object');
+    if (!d.profiles.length) d.profiles = [newProfile()];
+    d.profiles.forEach((p, i) => {
+      p.id = p.id || 'p' + Date.now().toString(36) + i;
+      p.name = str(p.name).trim() || 'Profil ' + (i + 1);
+      p.birthdays = (Array.isArray(p.birthdays) ? p.birthdays : []).filter(b => b && isD(b.date))
+        .map(b => Object.assign(b, { name: str(b.name) || '?', short: str(b.short) }));
+      p.termine = (Array.isArray(p.termine) ? p.termine : []).filter(t => t && isD(t.from))
+        .map(t => Object.assign(t, { name: str(t.name) || '?', short: str(t.short), to: isD(t.to) && t.to >= t.from ? t.to : t.from,
+          repeat: t.repeat === 'jährlich' ? 'jährlich' : 'nie', art: ['Nur Termin', 'freier Tag', 'Arbeitstag'].includes(t.art) ? t.art : 'Nur Termin' }));
+      p.persons = (Array.isArray(p.persons) ? p.persons : []).filter(pp => pp && typeof pp === 'object').slice(0, 8);
+      p.persons.forEach(pp => {
+        pp.name = str(pp.name) || '?';
+        pp.entries = (Array.isArray(pp.entries) ? pp.entries : []).filter(e => e && isD(e.from))
+          .map(e => Object.assign(e, { to: isD(e.to) && e.to >= e.from ? e.to : e.from, reason: str(e.reason) || 'Urlaub', comment: str(e.comment) }));
+      });
+    });
+    d.profiles.forEach(p => {
+      const base = newProfile(p.name);
+      if (!p.holidays || !Object.keys(p.holidays).length) p.holidays = defaultHolidays(p.bundesland || 'NW');
+      Object.keys(base).forEach(k => { if (p[k] == null) p[k] = base[k]; });
+      p.colors = Object.assign({}, DEFAULT_COLORS, p.colors);
+      p.show = Object.assign({}, base.show, p.show);
+      const stDef = defaultHolidays(p.bundesland || 'NW');
+      C.HOLIDAY_KEYS.forEach(k => { if (p.holidays[k] == null) p.holidays[k] = stDef[k]; });
+      if (!p.holidaysBl) {
+        if (isOldDefault(p.holidays)) p.holidays = C.holidaysForState(p.bundesland, p.holidays);
+        p.holidaysBl = true;
+      }
+      p.persons.forEach((pp, i) => { pp.color = pp.color || PERSON_COLORS[i % 8]; pp.entries = pp.entries || []; pp.days = +pp.days || 0; });
+    });
+    if (!d.profiles.some(p => p.id === d.activeProfile)) d.activeProfile = d.profiles[0].id;
+    d.year = Math.round(+d.year); if (!(d.year >= 1900 && d.year <= 2199)) d.year = new Date().getFullYear();
+    d.app = 'jahreskalender'; d.version = 1;
+    return d;
+  }
+  const firstStart = !localStorage.getItem(KEY_DATA);
+  let data = normalize(load(KEY_DATA));
+  let ferienUser = load(KEY_FERIEN) || {};
+  // Ältere Versionen haben beim Download mehrere Abschnitte (z. B. Berufsschulen, Inseln) zu einem viel zu langen
+  // Zeitraum zusammengefasst. Genau diese falschen Zeiträume einmalig entfernen, dann gelten die korrigierten Daten.
+  (window.FERIEN_ALT_FALSCH || []).forEach(([bl, y, t, a, b]) => {
+    const r = ((ferienUser[bl] || {})[y] || {})[t];
+    if (r && r[0] === a && r[1] === b) { delete ferienUser[bl][y][t]; ferienUser.bereinigt = true; }
+  });
+  if (ferienUser.bereinigt) { delete ferienUser.bereinigt; store(KEY_FERIEN, ferienUser); }
+  // Sicherungs-Erinnerung: wann zuletzt exportiert, wie viele Änderungen seitdem
+  const KEY_BACKUP = 'jk-backup-v1';
+  const backup = load(KEY_BACKUP) || {};
+  const ui = Object.assign({ tab: 'kalender', sub: 'geburtstage', view: window.innerWidth < 800 ? 'monat' : 'jahr', month: new Date().getMonth() + 1, pdfSize: 'a4', pdfLayout: 'half' }, load(KEY_UI) || {});
+  if (ui.tab === 'liste') ui.tab = 'kalender';   // Reiter „Liste“ gibt es nicht mehr
+  if (ui.tab === 'abwesenheit') { ui.tab = 'eingaben'; ui.sub = 'abwesenheit'; }   // Reiter „Urlaub“ steckt jetzt in Eingaben
+  function load(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
+  function store(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { toast('Speichern im Browser nicht möglich: ' + e.message, true); } }
+  const save = () => store(KEY_DATA, data);
+  const saveUI = () => store(KEY_UI, ui);
+  const prof = () => data.profiles.find(p => p.id === data.activeProfile);
+  function ferienAll() {
+    const out = JSON.parse(JSON.stringify(window.FERIEN_DEFAULT || {}));
+    // je Ferienart überlagern (nicht das ganze Jahr), damit mitgelieferte Termine erhalten bleiben
+    Object.keys(ferienUser).forEach(bl => {
+      out[bl] = out[bl] || {};
+      Object.keys(ferienUser[bl] || {}).forEach(y => { out[bl][y] = Object.assign({}, out[bl][y], ferienUser[bl][y]); });
+    });
+    return out;
+  }
+  let Y = null;
+  const rebuild = () => { Y = C.buildYear(data.year, prof(), ferienAll()); };
+
+  // ---------------------------------------------------------------- Hilfen
+  function toast(msg, err) {
+    const t = $('#toast'); t.textContent = msg; t.className = 'toast show' + (err ? ' err' : '');
+    clearTimeout(toast.t); toast.t = setTimeout(() => t.className = 'toast', err ? 6000 : 3000);
+  }
+  const lineText = it => (it.type === 'feiertag' && it.free ? '*' : '') + it.text;
+  const dateDE = s => C.fmt.de(s);
+  function confirmBox(msg) { return window.confirm(msg); }
+  // Löschen mit „Rückgängig“: vorher Stand merken, danach 8 Sekunden lang wiederherstellbar
+  function commitUndo(msg, before) {
+    commit();
+    const t = $('#toast');
+    t.innerHTML = `<span>${esc(msg)}</span> <button class="undo" type="button">Rückgängig</button>`;
+    t.className = 'toast show';
+    $('.undo', t).onclick = () => { data = normalize(JSON.parse(before)); clearTimeout(toast.t); t.className = 'toast'; commit('Wiederhergestellt.'); };
+    clearTimeout(toast.t); toast.t = setTimeout(() => t.className = 'toast', 8000);
+  }
+
+  // Dialog mit Formular. fields: [{key,label,type,options,required,value,help}]
+  // Wurde der Eintrag aus dem Tagesfenster geöffnet, danach wieder den Tag anzeigen
+  let returnToDay = null;
+  function closeForm() {
+    $('#dlg').close();
+    if (returnToDay && Y.days[returnToDay]) { const s = returnToDay; returnToDay = null; dayDialog(s); } else returnToDay = null;
+  }
+  $('#dlg').addEventListener('cancel', () => { returnToDay = null; });   // Esc: nicht zurückspringen
+  // Enter in einem Eingabefeld: immer „Speichern“ (bzw. „Los geht’s“, „PDF erstellen“) auslösen.
+  // Ohne das würde der Browser den ersten Knopf im Dialog drücken – das war „Löschen“ oder „Abbrechen“.
+  $('#dlg').addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.isComposing || e.target.tagName !== 'INPUT' || /^(button|submit|checkbox|radio|color|file)$/.test(e.target.type)) return;
+    e.preventDefault();
+    const ok = $('#dlgOk') || $('#wOk');
+    if (ok && $('#dlg').contains(ok)) ok.click();
+  });
+  // Alle Knöpfe im Dialog sind normale Knöpfe, keine Absende-Knöpfe
+  new MutationObserver(() => $$('#dlg button:not([type])').forEach(b => b.type = 'button')).observe($('#dlg'), { childList: true, subtree: true });
+  function formDialog(title, fields, onSave, extraBtn) {
+    const dlg = $('#dlg');
+    $('#dlgTitle').textContent = title;
+    const body = $('#dlgBody');
+    body.innerHTML = fields.map(f => {
+      const id = 'f_' + f.key, v = f.value == null ? '' : f.value;
+      let inp;
+      if (f.type === 'select') inp = `<select id="${id}">${f.options.map(o => `<option${o === v ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+      else if (f.type === 'color') inp = `<input id="${id}" type="color" value="${esc(v || '#888888')}">`;
+      else inp = `<input id="${id}" type="${f.type || 'text'}" value="${esc(v)}"${f.max ? ` maxlength="${f.max}"` : ''}${f.type === 'number' ? ' inputmode="numeric" min="0"' : ''}>`;
+      return `<label class="fld"><span>${esc(f.label)}${f.required ? ' *' : ''}</span>${inp}${f.help ? `<small>${esc(f.help)}</small>` : ''}</label>`;
+    }).join('') + '<p class="dlgErr" id="dlgErr"></p>';
+    const foot = $('#dlgFoot');
+    foot.innerHTML = (extraBtn ? `<button class="btn danger" id="dlgExtra">${esc(extraBtn.label)}</button>` : '') + '<span class="sp"></span><button class="btn" id="dlgCancel">Abbrechen</button><button class="btn primary" id="dlgOk">Speichern</button>';
+    $('#dlgCancel').onclick = closeForm;
+    if (extraBtn) $('#dlgExtra').onclick = () => { if (extraBtn.onClick() !== false) closeForm(); };
+    $('#dlgOk').onclick = () => {
+      const vals = {};
+      fields.forEach(f => { const el = $('#f_' + f.key); vals[f.key] = f.type === 'number' ? (el.value === '' ? '' : +el.value) : el.value.trim(); });
+      const miss = fields.find(f => f.required && (vals[f.key] === '' || vals[f.key] == null));
+      if (miss) { $('#dlgErr').textContent = 'Bitte „' + miss.label + '“ ausfüllen.'; return; }
+      const err = onSave(vals);
+      if (err) { $('#dlgErr').textContent = err; return; }
+      closeForm();
+    };
+    dlg.showModal();
+    const first = body.querySelector('input,select'); if (first && window.matchMedia('(pointer:fine)').matches) first.focus();
+  }
+
+  // ---------------------------------------------------------------- Kopf
+  function renderHeader() {
+    $('#year').textContent = data.year;
+    $('#profileSel').innerHTML = data.profiles.map(p => `<option value="${p.id}"${p.id === data.activeProfile ? ' selected' : ''}>${esc(p.name)}</option>`).join('');
+    $$('.tabs > button').forEach(b => b.classList.toggle('on', b.dataset.tab === ui.tab));
+    $('#btnHelp').classList.toggle('on', ui.tab === 'hilfe');
+  }
+
+  // ---------------------------------------------------------------- Kalender
+  function dayClass(d) {
+    const wd = C.dow(d.date), p = prof();
+    if (d.holidayFree) return 'hol';
+    if (wd === 6) return 'sun';
+    if (wd === 5 || !p.weekdays[wd]) return 'sat';
+    return '';
+  }
+  function renderKalender() {
+    const p = prof(), y = data.year;
+    const absMany = Y.stats.filter(st => st.entries.some(e => e.inYear)).length > 4;   // viele Personen: schmalere Balken
+    const head = `<div class="kalTools">
+      <div class="seg"><button data-view="jahr" class="${ui.view === 'jahr' ? 'on' : ''}">Jahr</button><button data-view="monat" class="${ui.view === 'monat' ? 'on' : ''}">Monat</button></div>
+      <span class="info">${Y.workdays} Arbeitstage · ${Y.freedays} freie Tage</span></div>`;
+    let body = '';
+    if (ui.view === 'jahr') {
+      body = `<h2 class="kalTitle">${esc((p.title || 'Jahreskalender') + ' ' + y)}</h2><div class="yearWrap"><div class="year">`;
+      for (let m = 1; m <= 12; m++) {
+        body += `<div class="mcol"><div class="mhead">${C.MONTHS[m - 1]}</div>`;
+        const dim = C.daysInMonth(y, m);
+        for (let dd = 1; dd <= 31; dd++) {
+          if (dd > dim) { body += '<div class="day empty"></div>'; continue; }
+          const s = C.iso(y, m, dd), d = Y.days[s];
+          const lines = [].concat(d.top, d.mid, d.bot).map(lineText);
+          const tip = d.items.map(it => it.text).join('\n');
+          body += `<div class="day${d.ferien ? ' fer' : ''}${s === todayISO() ? ' today' : ''}" data-d="${s}" title="${esc(tip)}">
+            <div class="dn ${dayClass(d)}"><b>${String(dd).padStart(2, '0')} ${C.WD[C.dow(s)]}</b>${d.kw ? `<i>${d.kw}.KW</i>` : ''}</div>
+            <div class="tx${d.moon ? ' hm' : ''}">${lines.map(l => `<div>${esc(l)}</div>`).join('')}</div>
+            ${d.moon ? `<span class="moon">${d.moon.full ? '○' : '●'}</span>` : ''}
+            ${d.ferien ? '<i class="fs"></i>' : ''}<div class="abs${absMany ? ' many' : ''}">${absSlots(d)}</div></div>`;
+        }
+        body += '</div>';
+      }
+      body += '</div></div>' + kalFooter();
+    } else {
+      const m = ui.month, dim = C.daysInMonth(y, m);
+      body = `<div class="monthNav"><button class="btn icon" id="mPrev" aria-label="Vormonat">‹</button><h2>${C.MONTHS[m - 1]} ${y}</h2><button class="btn icon" id="mNext" aria-label="Folgemonat">›</button></div><div class="mlist">`;
+      for (let dd = 1; dd <= dim; dd++) {
+        const s = C.iso(y, m, dd), d = Y.days[s];
+        const items = d.items.filter(it => it.type !== 'mond' || true);
+        body += `<div class="mrow${d.ferien ? ' fer' : ''}${s === todayISO() ? ' today' : ''}" data-d="${s}">
+          <div class="dn ${dayClass(d)}"><b>${String(dd).padStart(2, '0')}</b><span>${C.WD[C.dow(s)]}</span>${d.kw ? `<i>KW ${d.kw}</i>` : ''}</div>
+          <div class="mtx">${items.map(it => `<div class="it ${it.type}">${esc(lineText(it))}</div>`).join('')}
+          ${d.abs.map(a => `<div class="it absit"><i style="background:${esc(a.color)}"></i>${esc(a.name)}: ${esc(a.reason)}${a.comment ? ' – ' + esc(a.comment) : ''}</div>`).join('')}
+          ${d.ferien ? `<div class="it ferit">${esc(d.ferien)}</div>` : ''}</div></div>`;
+      }
+      body += '</div>';
+    }
+    // Am PC stehen Jahr/Monat, Arbeitstage und „Heute“ rechts in der Reiterzeile, am Handy über dem Kalender
+    const hints = backupHint() + ferienHint();
+    if (wideScreen.matches) { $('#tabTools').innerHTML = head; $('#main').innerHTML = hints + body; }
+    else $('#main').innerHTML = hints + head + body;
+    if ($('#fhLoad')) {
+      $('#fhLoad').onclick = () => loadFerien(prof().bundesland, data.year - 1, data.year + 1, true);
+      $('#fhEdit').onclick = () => { ui.tab = 'eingaben'; ui.sub = 'ferien'; saveUI(); render(); window.scrollTo(0, 0); };
+    }
+    if ($('#bkNow')) { $('#bkNow').onclick = exportData; $('#bkLater').onclick = () => { backup.snooze = Date.now() + 7 * 864e5; store(KEY_BACKUP, backup); render(); }; }
+    $$('.seg button').forEach(b => b.onclick = () => { ui.view = b.dataset.view; saveUI(); render(); });
+    if ($('#mPrev')) {
+      $('#mPrev').onclick = () => { if (ui.month === 1) { ui.month = 12; data.year--; save(); rebuild(); } else ui.month--; saveUI(); render(); };
+      $('#mNext').onclick = () => { if (ui.month === 12) { ui.month = 1; data.year++; save(); rebuild(); } else ui.month++; saveUI(); render(); };
+    }
+    $$('[data-d]', $('#main')).forEach(el => {
+      el.onclick = () => dayDialog(el.dataset.d);
+      // per Tastatur bedienbar: Tab zum Tag, Enter oder Leertaste öffnet die Details
+      el.tabIndex = 0; el.setAttribute('role', 'button');
+      el.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); dayDialog(el.dataset.d); } };
+    });
+    if (jumpToday) { const start = jumpToday === 'start'; jumpToday = false; requestAnimationFrame(() => {
+      const el = $('[data-d="' + todayISO() + '"]', $('#main'));
+      if (el) { el.scrollIntoView({ block: 'center', inline: 'center', behavior: start ? 'auto' : 'smooth' }); el.focus({ preventScroll: true }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1800); }
+    }); }
+    if (ui.view === 'jahr') requestAnimationFrame(fitCells);
+  }
+  // Text in den Tageszellen: bis zum Rand schreiben, bei Platzmangel Schrift verkleinern
+  function fitCells() {
+    // Jeder Eintrag bleibt eine eigene Zeile (kein Umbruch). Passt etwas nicht, wird die Schrift kleiner.
+    $$('.year .tx').forEach(tx => {
+      if (!tx.children.length) return;
+      // Breite genau messen (Bruchteile von Pixeln): scrollWidth ist gerundet und übersieht knappe Überläufe,
+      // die der Browser dann trotzdem mit „…“ abschneidet
+      const rg = document.createRange();
+      const wide = c => { rg.selectNodeContents(c); return rg.getBoundingClientRect().width > c.getBoundingClientRect().width - 0.5; };
+      const over = () => tx.scrollHeight > tx.clientHeight + 1 || Array.from(tx.children).some(wide);
+      let fs = 10;
+      tx.style.fontSize = '';
+      while (over() && fs > 6) { fs -= 0.5; tx.style.fontSize = fs + 'px'; }
+    });
+  }
+  const wideScreen = window.matchMedia('(min-width: 701px)');
+  wideScreen.addEventListener('change', () => { if (ui.tab === 'kalender') render(); });
+  window.addEventListener('resize', () => { if (ui.tab === 'kalender' && ui.view === 'jahr') fitCells(); });
+  // feste Spur je Person, damit die Balken über mehrere Tage durchgehend sind
+  function absSlots(d) {
+    if (!d.abs.length) return '';
+    const act = Y.stats.map((st, i) => st.entries.some(e => e.inYear) ? i : -1).filter(i => i >= 0);
+    const max = Math.max(...d.abs.map(a => act.indexOf(a.pi)));
+    let h = '';
+    for (let k = 0; k <= max; k++) {
+      const a = d.abs.find(x => act.indexOf(x.pi) === k);
+      h += a ? `<i style="background:${esc(a.color)}" title="${esc(C.absenceTip(a.name, a))}"></i>` : '<i></i>';
+    }
+    return h;
+  }
+  // „Heute“: aktuelles Jahr und (in der Monatsansicht) aktuellen Monat zeigen und zum Tag scrollen
+  let jumpToday = false;
+  function goToday() {
+    const t = new Date(), yNow = t.getFullYear();
+    ui.month = t.getMonth() + 1; ui.tab = 'kalender'; saveUI(); jumpToday = true;
+    if (data.year !== yNow) { data.year = yNow; viewChange(); } else render();
+  }
+  function todayISO() { const t = new Date(); return C.iso(t.getFullYear(), t.getMonth() + 1, t.getDate()); }
+  function kalFooter() {
+    const p = prof();
+    const fer = C.FERIEN_TYPES.map(t => {
+      const r = Y.ferien.filter(f => f.type === t && f.year === data.year);
+      return `<div><b>${FERIEN_KURZ[t] || t}</b><span>${r.length ? r.map(f => C.fmt.deShort(f.from) + ' – ' + C.fmt.deShort(f.to)).join(', ') : '–'}</span></div>`;
+    }).join('');
+    const pers = Y.stats.filter(s => s.entries.some(e => e.inYear)).map(s => `<span class="pl"><i style="background:${esc(s.person.color)}"></i>${esc(s.person.name)} <b title="${s.person.days ? 'genommene Urlaubstage / Urlaubstage im Jahr' : 'genommene Urlaubstage'}">${s.urlaub}${s.person.days ? '/' + s.person.days : ''}</b></span>`).join('');
+    return `<div class="kalFoot">
+      ${p.show.ferien !== false ? `<div class="ferTab"><h3>Schulferien ${esc(C.BUNDESLAENDER[p.bundesland] || '')} ${data.year}</h3><div class="ferGrid">${fer}</div></div>` : ''}
+      <div class="leg">${(p.legend || []).filter(Boolean).map(l => `<div>${esc(l)}</div>`).join('')}${pers ? `<div>${pers}</div>` : ''}
+      <div class="small">* = arbeitsfreier Feiertag · ● Neumond · ○ Vollmond · Tag antippen für Details</div></div></div>`;
+  }
+  function dayDialog(s) {
+    const d = Y.days[s];
+    const dlg = $('#dlg');
+    $('#dlgTitle').textContent = C.fmt.deLong(s);
+    // Eigene Einträge (Geburtstag, Termin, Abwesenheit) und Ferien bekommen einen „Ändern“-Knopf
+    const edBtn = (key, label) => `<button class="btn sm edBtn" data-ed="${key}" aria-label="${esc(label)} ändern">✏️ Ändern</button>`;
+    const li = (cls, html, key, label) => `<li class="${cls}${key ? ' ed' : ''}"><span class="dl">${html}</span>${key ? edBtn(key, label) : ''}</li>`;
+    const rows = d.items.map(it => {
+      const html = esc(lineText(it)) + (it.type === 'geburtstag' && it.age > 0 ? ` <small>(* ${dateDE(it.born)})</small>` : '') + (it.type === 'termin' && it.from !== it.to ? ` <small>${dateDE(it.from)} – ${dateDE(it.to)}</small>` : '');
+      const key = it.type === 'geburtstag' && it.bi != null ? 'g' + it.bi : it.type === 'termin' && it.ti != null ? 't' + it.ti : '';
+      return li(it.type, html, key, it.name || it.text);
+    })
+      .concat(d.abs.map(a => li('absit', `<i style="background:${esc(a.color)}"></i>${esc(a.name)}: ${esc(a.reason)}${a.comment ? ' – ' + esc(a.comment) : ''} <small>${dateDE(a.from)} – ${dateDE(a.to)}</small>`, 'a' + a.pi + '_' + a.ei, a.name + ' ' + a.reason)))
+      .concat(d.ferien ? [li('ferit', esc(d.ferien), 'f', d.ferien)] : []);
+    $('#dlgBody').innerHTML = `<p class="dayInfo">${d.work ? 'Arbeitstag' : 'arbeitsfreier Tag'}${d.kw || C.isoWeek(s) ? ' · KW ' + C.isoWeek(s) : ''}</p>
+      ${rows.length ? `<ul class="dayList">${rows.join('')}</ul>` : '<p class="muted">Keine Einträge.</p>'}`;
+    $('#dlgFoot').innerHTML = `<button class="btn" data-add="termin">+ Termin</button><button class="btn" data-add="geb">+ Geburtstag</button><button class="btn" data-add="abw">+ Abwesenheit</button><span class="sp"></span><button class="btn primary" id="dlgCancel">Schließen</button>`;
+    $('#dlgCancel').onclick = () => dlg.close();
+    $$('[data-ed]', $('#dlgBody')).forEach(b => b.onclick = () => {
+      const k = b.dataset.ed;
+      dlg.close();
+      if (k === 'f') { ui.tab = 'eingaben'; ui.sub = 'ferien'; saveUI(); render(); window.scrollTo(0, 0); return; }
+      returnToDay = s;   // nach Speichern/Abbrechen wieder zu diesem Tag
+      if (k[0] === 'g') editGeburtstag(+k.slice(1));
+      else if (k[0] === 't') editTermin(+k.slice(1));
+      else { const [pi, ei] = k.slice(1).split('_').map(Number); editAbwesenheit(pi, ei); }
+    });
+    $$('[data-add]', $('#dlgFoot')).forEach(b => b.onclick = () => {
+      dlg.close();
+      if (b.dataset.add === 'termin') editTermin(-1, { from: s, to: s });
+      else if (b.dataset.add === 'geb') editGeburtstag(-1, { date: s });
+      else editAbwesenheit(null, -1, { from: s, to: s });
+    });
+    dlg.showModal();
+  }
+
+  // ---------------------------------------------------------------- Abwesenheitsliste
+  // ---------------------------------------------------------------- Eingaben
+  function renderEingaben() {
+    const subs = { geburtstage: 'Geburtstage', termine: 'Termine', abwesenheit: 'Abwesenheit', ferien: 'Schulferien' };
+    let h = `<div class="subtabs">${Object.entries(subs).map(([k, v]) => `<button data-sub="${k}" class="${ui.sub === k ? 'on' : ''}">${v}</button>`).join('')}</div><div id="subMain"></div>`;
+    $('#main').innerHTML = h;
+    $$('.subtabs button').forEach(b => b.onclick = () => { if (ui.sub !== b.dataset.sub) ui.q2 = ''; ui.sub = b.dataset.sub; saveUI(); renderEingaben(); });
+    ({ geburtstage: subGeburtstage, termine: subTermine, abwesenheit: subAbwesenheit, ferien: subFerien })[ui.sub]();
+  }
+  function listTools(label, addFn) {
+    return `<div class="listHead"><input type="search" id="q2" placeholder="Suchen …" value="${esc(ui.q2 || '')}">
+      <select id="sort"><option value="date"${ui.sort !== 'name' && ui.sort !== 'day' ? ' selected' : ''}>nach Datum (Jahr, Monat, Tag)</option><option value="day"${ui.sort === 'day' ? ' selected' : ''}>nach Tag im Jahr</option><option value="name"${ui.sort === 'name' ? ' selected' : ''}>nach Name</option></select>
+      <button class="btn primary" id="btnAdd">+ ${label}</button></div>`;
+  }
+  function bindListTools(rerender, addFn) {
+    const q = $('#q2'); q.oninput = () => { ui.q2 = q.value; rerender(true); };   // nur Treffer erneuern
+    $('#sort').onchange = e => { ui.sort = e.target.value; saveUI(); rerender(); };
+    $('#btnAdd').onclick = addFn;
+  }
+  // „12 Einträge.“ bzw. bei aktiver Suche „3 von 12 Einträgen.“
+  const countText = (n, all) => ui.q2 ? n + ' von ' + all + (all === 1 ? ' Eintrag.' : ' Einträgen.') : all + (all === 1 ? ' Eintrag.' : ' Einträge.');
+  const matches = (o, keys) => !ui.q2 || keys.some(k => String(o[k] || '').toLowerCase().includes(ui.q2.toLowerCase()));
+
+  function subGeburtstage(onlyRes) {
+    const p = prof();
+    const L = p.birthdays.map((b, i) => ({ b, i })).filter(x => matches(x.b, ['name', 'short']));
+    L.sort((a, b) => ui.sort === 'name' ? a.b.name.localeCompare(b.b.name, 'de') : ui.sort === 'day' ? a.b.date.slice(5).localeCompare(b.b.date.slice(5)) : a.b.date.localeCompare(b.b.date) || a.b.name.localeCompare(b.b.name, 'de'));
+    const res = `<table class="tbl click"><thead><tr><th>Name</th><th>Datum</th><th>im Kalender</th><th class="r">${data.year}</th></tr></thead><tbody>
+      ${L.map(({ b, i }) => `<tr data-i="${i}"><td>${esc(b.name)}</td><td class="nw">${dateDE(b.date)}</td><td>${esc(b.short || '')}</td><td class="r">${data.year - C.yearOf(b.date)}</td></tr>`).join('')}</tbody></table>`;
+    if (!(onlyRes && $('#subRes'))) {
+      $('#subMain').innerHTML = listTools('Geburtstag') + `<p class="small"><span id="cnt"></span> Für Jahres- und Todestage das Ursprungsjahr eintragen, dann wird die Zahl der Jahre berechnet.</p><div id="subRes"></div>`;
+      bindListTools(subGeburtstage, () => editGeburtstag(-1));
+    }
+    $('#subRes').innerHTML = res;
+    $('#cnt').textContent = countText(L.length, p.birthdays.length);
+    $$('tr[data-i]').forEach(tr => tr.onclick = () => editGeburtstag(+tr.dataset.i));
+  }
+  function editGeburtstag(i, preset) {
+    const p = prof(), b = i >= 0 ? p.birthdays[i] : Object.assign({ name: '', date: '', short: '' }, preset);
+    formDialog(i >= 0 ? 'Geburtstag bearbeiten' : 'Neuer Geburtstag / Jahrestag', [
+      { key: 'name', label: 'Name / Bezeichnung', required: true, value: b.name },
+      { key: 'date', label: 'Datum (mit Jahr)', type: 'date', required: true, value: b.date },
+      { key: 'short', label: 'Kurzname für den Kalender', value: b.short, help: 'Leer = wie der Name' }
+    ], v => { const o = { name: v.name, date: v.date, short: v.short }; if (i >= 0) p.birthdays[i] = o; else p.birthdays.push(o); commit('Gespeichert.'); },
+    i >= 0 ? { label: 'Löschen', onClick: () => { const bf = JSON.stringify(data); p.birthdays.splice(i, 1); commitUndo('„' + b.name + '“ gelöscht.', bf); } } : null);
+  }
+
+  function subTermine(onlyRes) {
+    const p = prof();
+    const L = p.termine.map((t, i) => ({ t, i })).filter(x => matches(x.t, ['name', 'short']));
+    L.sort((a, b) => ui.sort === 'name' ? a.t.name.localeCompare(b.t.name, 'de') : ui.sort === 'day' ? a.t.from.slice(5).localeCompare(b.t.from.slice(5)) : a.t.from.localeCompare(b.t.from) || a.t.name.localeCompare(b.t.name, 'de'));
+    const res = `<table class="tbl click"><thead><tr><th>Bezeichnung</th><th>von</th><th>bis</th><th>Wdh.</th><th>Art</th></tr></thead><tbody>
+      ${L.map(({ t, i }) => `<tr data-i="${i}"><td>${esc(t.name)}${t.short && t.short !== t.name ? `<br><small>${esc(t.short)}</small>` : ''}</td><td class="nw">${dateDE(t.from)}</td><td class="nw">${t.to !== t.from ? dateDE(t.to) : ''}</td><td>${esc(t.repeat)}</td><td>${esc(t.art)}</td></tr>`).join('')}</tbody></table>`;
+    if (!(onlyRes && $('#subRes'))) {
+      $('#subMain').innerHTML = listTools('Termin') + `<p class="small"><span id="cnt"></span></p><div id="subRes"></div>`;
+      bindListTools(subTermine, () => editTermin(-1));
+    }
+    $('#subRes').innerHTML = res;
+    $('#cnt').textContent = countText(L.length, p.termine.length);
+    $$('tr[data-i]').forEach(tr => tr.onclick = () => editTermin(+tr.dataset.i));
+  }
+  function editTermin(i, preset) {
+    const p = prof(), t = i >= 0 ? p.termine[i] : Object.assign({ name: '', from: '', to: '', short: '', repeat: 'nie', art: 'Nur Termin' }, preset);
+    formDialog(i >= 0 ? 'Termin bearbeiten' : 'Neuer Termin', [
+      { key: 'name', label: 'Bezeichnung', required: true, value: t.name },
+      { key: 'from', label: 'von Datum', type: 'date', required: true, value: t.from },
+      { key: 'to', label: 'bis Datum', type: 'date', value: t.to !== t.from ? t.to : '', help: 'Leer = nur ein Tag' },
+      { key: 'short', label: 'Kurzbezeichnung für den Kalender', value: t.short, help: 'Leer = wie die Bezeichnung' },
+      { key: 'repeat', label: 'Wiederholung', type: 'select', options: ['nie', 'jährlich'], value: t.repeat },
+      { key: 'art', label: 'Art des Tages', type: 'select', options: ['Nur Termin', 'freier Tag', 'Arbeitstag'], value: t.art, help: '„freier Tag“ z. B. für Brückentage oder Betriebsferien' }
+    ], v => {
+      const to = v.to || v.from;
+      if (to < v.from) return 'Das Enddatum liegt vor dem Anfangsdatum.';
+      if (C.diffDays(v.from, to) > 366) return 'Ein Termin darf höchstens ein Jahr dauern.';
+      if (v.repeat === 'jährlich' && to >= v.from.replace(/^\d{4}/, y => +y + 1))
+        return 'Ein jährlicher Termin muss vor dem gleichen Tag im Folgejahr enden, sonst überschneiden sich die Wiederholungen.';
+      const o = { name: v.name, from: v.from, to, short: v.short, repeat: v.repeat, art: v.art };
+      if (i >= 0) p.termine[i] = o; else p.termine.push(o); commit('Gespeichert.');
+    }, i >= 0 ? { label: 'Löschen', onClick: () => { const bf = JSON.stringify(data); p.termine.splice(i, 1); commitUndo('„' + t.name + '“ gelöscht.', bf); } } : null);
+  }
+
+  function subAbwesenheit() {
+    const p = prof();
+    // Übersicht (Anspruch, genommen, Rest) und Eingabe in einem: früher eigener Reiter „Urlaub“
+    let h = `<h2 class="printOnly">Urlaubsübersicht ${data.year} – ${esc(p.name)}</h2><div class="listHead"><span class="small">Bis zu 8 Personen. Gezählt werden nur Arbeitstage, Wochenenden und freie Feiertage nicht. Zahlen für ${data.year}.</span>
+      <button class="btn" onclick="window.print()">Drucken</button><button class="btn primary" id="btnPers"${p.persons.length >= 8 ? ' disabled' : ''}>+ Person</button></div>`;
+    p.persons.forEach((pp, pi) => {
+      const st = Y.stats[pi] || { urlaub: 0, rest: pp.days, total: 0, byReason: {}, entries: [] };
+      const ent = pp.entries.map((e, i) => ({ e, i, s: st.entries[i] })).sort((a, b) => a.e.from < b.e.from ? 1 : -1);
+      h += `<section class="card"><h3><i class="dot" style="background:${esc(pp.color)}"></i>${esc(pp.name)}
+        <span class="sp"></span><button class="btn sm" data-ep="${pi}">Person bearbeiten</button><button class="btn sm primary" data-na="${pi}">+ Abwesenheit</button></h3>
+        <div class="kpis">${pp.days ? `<div><b>${pp.days}</b><span>Urlaubsanspruch</span></div>` : ''}<div><b>${st.urlaub}</b><span>${esc(p.reasons[0])} genommen</span></div>
+        ${pp.days ? `<div class="${st.rest < 0 ? 'neg' : ''}"><b>${st.rest}</b><span>Resturlaub</span></div>` : ''}<div><b>${st.total}</b><span>Abwesend gesamt</span></div></div>
+        <p class="small">${p.reasons.map(r => esc(r) + ': ' + (st.byReason[r] || 0)).join(' · ')}</p>
+        ${ent.length ? `<table class="tbl click"><thead><tr><th>Grund</th><th>von</th><th>bis</th><th class="r">Tage</th></tr></thead><tbody>${ent.map(({ e, i, s }) => `<tr data-p="${pi}" data-i="${i}"${s && s.inYear ? '' : ' class="other"'}><td>${esc(e.reason)}${e.comment ? `<br><small>${esc(e.comment)}</small>` : ''}</td><td class="nw">${C.fmt.deShort(e.from)}${e.from.slice(0, 4)}</td><td class="nw">${C.fmt.deShort(e.to)}${e.to.slice(0, 4)}</td><td class="r">${s && s.inYear ? s.days : '–'}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Noch keine Einträge.</p>'}</section>`;
+    });
+    $('#subMain').innerHTML = h;
+    $('#btnPers').onclick = () => editPerson(-1);
+    $$('[data-ep]').forEach(b => b.onclick = () => editPerson(+b.dataset.ep));
+    $$('[data-na]').forEach(b => b.onclick = () => editAbwesenheit(+b.dataset.na, -1));
+    $$('tr[data-p]').forEach(tr => tr.onclick = () => editAbwesenheit(+tr.dataset.p, +tr.dataset.i));
+  }
+  function editPerson(pi) {
+    const p = prof(), pp = pi >= 0 ? p.persons[pi] : { name: '', days: 30, color: PERSON_COLORS[p.persons.length % 8], entries: [] };
+    formDialog(pi >= 0 ? 'Person bearbeiten' : 'Neue Person', [
+      { key: 'name', label: 'Name', required: true, value: pp.name, max: 30 },
+      { key: 'days', label: 'Urlaubstage im Jahr', type: 'number', value: pp.days, help: '0 = kein fester Anspruch (z. B. Rentner): dann werden nur die genommenen Tage gezählt.' },
+      { key: 'color', label: 'Farbe im Kalender', type: 'color', value: pp.color }
+    ], v => { pp.name = v.name; pp.days = +v.days || 0; pp.color = v.color; if (pi < 0) p.persons.push(pp); commit('Gespeichert.'); },
+    pi >= 0 ? { label: 'Person löschen', onClick: () => { if (!confirmBox('„' + pp.name + '“ mit allen ' + pp.entries.length + ' Abwesenheiten löschen?')) return false; const bf = JSON.stringify(data); p.persons.splice(pi, 1); commitUndo('„' + pp.name + '“ gelöscht.', bf); } } : null);
+  }
+  function editAbwesenheit(pi, i, preset) {
+    const p = prof();
+    if (!p.persons.length) { toast('Bitte zuerst unter „Eingaben → Abwesenheit“ eine Person anlegen.', true); ui.tab = 'eingaben'; ui.sub = 'abwesenheit'; saveUI(); render(); return; }
+    const choosePerson = pi == null;
+    if (choosePerson) pi = 0;
+    const e = i >= 0 ? p.persons[pi].entries[i] : Object.assign({ reason: p.reasons[0], from: '', to: '', comment: '' }, preset);
+    const fields = [];
+    if (choosePerson) fields.push({ key: 'person', label: 'Person', type: 'select', options: p.persons.map(x => x.name), value: p.persons[0].name });
+    fields.push({ key: 'reason', label: 'Grund', type: 'select', options: p.reasons.filter(Boolean), value: e.reason },
+      { key: 'from', label: 'von Datum', type: 'date', required: true, value: e.from },
+      { key: 'to', label: 'bis Datum', type: 'date', value: e.to !== e.from ? e.to : '', help: 'Leer = nur ein Tag' },
+      { key: 'comment', label: 'Kommentar', value: e.comment || '', max: 60, help: 'Optional, z. B. „Dubai“. Erscheint beim Drüberfahren mit der Maus über den Balken.' });
+    formDialog(i >= 0 ? 'Abwesenheit bearbeiten' : 'Neue Abwesenheit' + (choosePerson ? '' : ' – ' + p.persons[pi].name), fields, v => {
+      const ppi = choosePerson ? p.persons.findIndex(x => x.name === v.person) : pi, pp = p.persons[ppi];
+      const to = v.to || v.from;
+      if (to < v.from) return 'Das Enddatum liegt vor dem Anfangsdatum.';
+      const clash = pp.entries.find((x, j) => j !== i && x.from <= to && v.from <= (x.to || x.from));
+      if (clash) return 'Überschneidung mit ' + clash.reason + ' vom ' + dateDE(clash.from) + ' bis ' + dateDE(clash.to) + '.';
+      const o = { reason: v.reason, from: v.from, to };
+      if (v.comment) o.comment = v.comment;
+      if (i >= 0) pp.entries[i] = o; else pp.entries.push(o);
+      commit('Gespeichert.');
+    }, i >= 0 ? { label: 'Löschen', onClick: () => { const bf = JSON.stringify(data); p.persons[pi].entries.splice(i, 1); commitUndo('Abwesenheit gelöscht.', bf); } } : null);
+  }
+
+  function subFerien() {
+    const p = prof(), fa = ferienAll(), bl = p.bundesland, years = [data.year - 1, data.year, data.year + 1];
+    const f = fa[bl] || {};
+    let h = `<div class="listHead"><label class="inl">Bundesland <select id="blSel">${Object.entries(C.BUNDESLAENDER).map(([k, v]) => `<option value="${k}"${k === bl ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
+      <button class="btn primary" id="btnLoad">Ferien aus dem Internet laden</button></div>
+      <p class="small">Quelle: openholidaysapi.org. Geladen werden ${years[0]} bis ${years[2]}. Einzelne Zeiträume kannst du unten antippen und ändern.</p>
+      <table class="tbl click"><thead><tr><th>Ferien</th>${years.map(y => `<th>${y}</th>`).join('')}</tr></thead><tbody>`;
+    C.FERIEN_TYPES.forEach(t => {
+      h += `<tr><td>${t}</td>${years.map(y => { const r = (f[y] || {})[t]; return `<td class="nw" data-y="${y}" data-t="${t}">${r ? C.fmt.deShort(r[0]) + ' – ' + C.fmt.deShort(r[1]) : '<span class="muted">–</span>'}</td>`; }).join('')}</tr>`;
+    });
+    h += '</tbody></table>';
+    $('#subMain').innerHTML = h;
+    $('#blSel').onchange = e => changeBundesland(e.target.value);
+    $('#btnLoad').onclick = () => loadFerien(bl, years[0], years[2], true);
+    $$('td[data-y]').forEach(td => td.onclick = () => {
+      const y = td.dataset.y, t = td.dataset.t, r = (f[y] || {})[t] || ['', ''];
+      formDialog(t + ' ' + y, [{ key: 'from', label: 'von', type: 'date', value: r[0] }, { key: 'to', label: 'bis', type: 'date', value: r[1] }], v => {
+        if (v.from && v.to && v.to < v.from) return 'Das Enddatum liegt vor dem Anfangsdatum.';
+        ferienUser[bl] = ferienUser[bl] || {}; ferienUser[bl][y] = Object.assign({}, (fa[bl] || {})[y], ferienUser[bl][y]);
+        if (v.from) ferienUser[bl][y][t] = [v.from, v.to || v.from]; else ferienUser[bl][y][t] = null;
+        store(KEY_FERIEN, ferienUser); rebuild(); render(); toast('Gespeichert.');
+      });
+    });
+  }
+  function mapFerien(name) {
+    const s = (name || '').toLowerCase();
+    if (s.includes('weihnacht')) return 'Weihnachtsferien';
+    if (s.includes('oster') || s.includes('frühjahr')) return 'Osterferien';
+    if (s.includes('pfingst')) return 'Pfingstferien';
+    if (s.includes('sommer')) return 'Sommerferien';
+    if (s.includes('herbst')) return 'Herbstferien';
+    if (s.includes('winter')) return 'Winterferien';
+    return null;
+  }
+  async function loadFerien(bl, y0, y1, verbose) {
+    const url = 'https://openholidaysapi.org/SchoolHolidays?countryIsoCode=DE&subdivisionCode=DE-' + bl +
+      '&validFrom=' + y0 + '-01-01&validTo=' + y1 + '-12-31&languageIsoCode=DE';
+    try {
+      if (verbose) toast('Lade Schulferien …');
+      const r = await fetch(url, { headers: { Accept: 'application/json' } });
+      if (!r.ok) throw new Error('Server antwortet mit ' + r.status);
+      const list = await r.json();
+      // Alle Abschnitte je Jahr und Ferienart sammeln. Die Quelle liefert für manche Länder zusätzlich Abschnitte,
+      // die nur für einen Teil gelten (z. B. Berufsschulen in MV, Inseln in SH) oder einzelne Brückentage.
+      const parts = {};
+      list.forEach(h => {
+        const nm = ((h.name || []).find(n => n.language === 'DE') || (h.name || [])[0] || {}).text;
+        const t = mapFerien(nm); if (!t || !h.startDate) return;
+        let yr = +h.startDate.slice(0, 4);
+        if (t === 'Weihnachtsferien' && h.startDate.slice(5, 7) === '01') yr--;
+        // Abschnitte nur für eine Schulart oder einen Teil des Landes werden nachrangig behandelt
+        const part = ((h.groups || []).length ? 2 : 0) + ((h.subdivisions || []).some(x => String(x.code || '').split('-').length > 2) ? 1 : 0);
+        (parts[yr + '|' + t] = parts[yr + '|' + t] || []).push({ from: h.startDate, to: h.endDate || h.startDate, part });
+      });
+      const res = {};
+      Object.entries(parts).forEach(([key, arr]) => {
+        const [yr, t] = key.split('|');
+        const best = Math.min(...arr.map(a => a.part));
+        let c = arr.filter(a => a.part === best).sort((a, b) => a.from < b.from ? -1 : 1);
+        // Sich überschneidende Abschnitte sind Varianten desselben Zeitraums: den kürzeren nehmen
+        // (die abweichenden Regelungen dauern in der Regel länger, z. B. Berufsschulen MV, Inseln SH)
+        const v = [];
+        c.forEach(a => {
+          const o = v.find(x => a.from <= x.to && x.from <= a.to);
+          if (!o) v.push(Object.assign({}, a));
+          else if (C.diffDays(a.from, a.to) < C.diffDays(o.from, o.to)) Object.assign(o, a);
+        });
+        // Direkt aneinander grenzende Abschnitte (höchstens ein Wochenende dazwischen) verbinden
+        const blocks = [];
+        v.sort((a, b) => a.from < b.from ? -1 : 1).forEach(a => {
+          const l = blocks[blocks.length - 1];
+          if (l && C.diffDays(l.to, a.from) <= 3) { if (a.to > l.to) l.to = a.to; } else blocks.push({ from: a.from, to: a.to });
+        });
+        // Einzelne Brückentage abseits der Ferien nicht mitzählen: der längste Block ist der Ferienzeitraum
+        blocks.sort((a, b) => C.diffDays(b.from, b.to) - C.diffDays(a.from, a.to) || (a.from < b.from ? 1 : -1));
+        res[yr] = res[yr] || {};
+        res[yr][t] = [blocks[0].from, blocks[0].to];
+      });
+      // Mitgelieferte (geprüfte) Termine haben Vorrang, geladen wird nur, was dort fehlt
+      const def = (window.FERIEN_DEFAULT || {})[bl] || {};
+      Object.keys(res).forEach(y => { Object.keys(res[y]).forEach(t => { if ((def[y] || {})[t]) delete res[y][t]; }); if (!Object.keys(res[y]).length) delete res[y]; });
+      if (!list.length) throw new Error('keine Ferien gefunden');
+      const n = Object.keys(res).length;
+      ferienUser[bl] = ferienUser[bl] || {};
+      Object.keys(res).forEach(y => { ferienUser[bl][y] = Object.assign({}, ferienUser[bl][y], res[y]); });
+      store(KEY_FERIEN, ferienUser); delete ferienFehler[bl]; rebuild(); render();
+      if (verbose) toast(n ? 'Schulferien für ' + Object.keys(res).sort().join(', ') + ' ergänzt.' : 'Die Schulferien sind aktuell – es gab nichts Neues.');
+      return true;
+    } catch (e) {
+      if (verbose) toast('Laden nicht möglich (' + e.message + '). Bitte Internetverbindung prüfen oder die Ferien von Hand eintragen.', true);
+      ferienFehler[bl] = true; if (!verbose && ui.tab === 'kalender') render();
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------- Einstellungen
+  // Bundesland wechseln (Einstellungen und Schulferien): Schulferien und gesetzliche Feiertage gemeinsam umstellen
+  function changeBundesland(bl) {
+    const p = prof(), name = C.BUNDESLAENDER[bl] || bl;
+    if (bl === p.bundesland) return;
+    // Eigene Auswahl des bisherigen Bundeslands merken; beim Zurückwechseln wird sie wiederhergestellt
+    p.holidaysByBl = p.holidaysByBl || {};
+    p.holidaysByBl[p.bundesland] = Object.assign({}, p.holidays);
+    const saved = p.holidaysByBl[bl];
+    const nv = saved ? Object.assign({}, saved) : C.holidaysForState(bl, p.holidays);
+    const diff = C.HOLIDAY_KEYS.filter(k => !!nv[k] !== !!p.holidays[k]);
+    p.bundesland = bl; p.holidays = nv;
+    commit(name + ': Schulferien und ' + (saved ? 'deine frühere Feiertagsauswahl' : 'Feiertage') + ' übernommen' + (diff.length ? ' (' + diff.map(k => (nv[k] ? '+ ' : '– ') + k).join(', ') + ')' : '') + '.');
+    autoFerien();
+  }
+  function renderEinstellungen() {
+    const p = prof();
+    // Feiertage in der Reihenfolge des angezeigten Jahres (Ostern & Co. wandern), mit Datum
+    const hDate = {}; (Y.hols || []).forEach(h => { const k = h.key || h.name; if (!hDate[k]) hDate[k] = h.date; });
+    const hol = C.HOLIDAY_KEYS.slice().sort((a, b) => (hDate[a] || '9').localeCompare(hDate[b] || '9'))
+      .map(k => `<label class="chk"><input type="checkbox" data-hol="${esc(k)}"${p.holidays[k] ? ' checked' : ''}><span>${esc(k)}${hDate[k] ? ` <small class="hd">${C.WD[C.dow(hDate[k])]} ${hDate[k].slice(8, 10)}.${hDate[k].slice(5, 7)}.</small>` : ''}</span></label>`).join('');
+    const show = Object.entries(SHOW_LABELS).map(([k, v]) => `<label class="chk"><input type="checkbox" data-show="${k}"${p.show[k] !== false ? ' checked' : ''}><span>${v}</span></label>`).join('');
+    const wd = C.WD_LONG.map((n, i) => `<label class="chk"><input type="checkbox" data-wd="${i}"${p.weekdays[i] ? ' checked' : ''}><span>${n}</span></label>`).join('');
+    const col = [['sat', 'Samstag / freier Wochentag'], ['sun', 'Sonntag'], ['holiday', 'Freier Feiertag'], ['ferien', 'Schulferien']].map(([k, l]) => `<label class="colr"><input type="color" data-col="${k}" value="${esc(p.colors[k])}"><span>${l}</span></label>`).join('');
+    $('#main').innerHTML = `
+      <section class="card"><h3>Profil</h3>
+        <div class="grid2"><label class="fld"><span>Name des Profils</span><input id="pName" value="${esc(p.name)}"></label>
+        <label class="fld"><span>Überschrift des Kalenders</span><input id="pTitle" value="${esc(p.title)}"><small>Die Jahreszahl wird automatisch angehängt.</small></label>
+        <label class="fld"><span>Legende Zeile 1</span><input id="pLeg1" value="${esc(p.legend[0] || '')}"></label>
+        <label class="fld"><span>Legende Zeile 2</span><input id="pLeg2" value="${esc(p.legend[1] || '')}"></label></div>
+        <div class="btnrow"><button class="btn" id="pNew">Neues Profil</button><button class="btn" id="pCopy">Profil kopieren</button><button class="btn danger" id="pDel"${data.profiles.length < 2 ? ' disabled' : ''}>Profil löschen</button></div></section>
+      <section class="card"><h3>Was im Kalender erscheint</h3><div class="chks">${show}</div></section>
+      <section class="card"><h3>Feiertage, die arbeitsfrei sind</h3><p class="small">Angehakt = freier Tag (Feld wird eingefärbt, zählt nicht als Arbeitstag). Nicht angehakt = Gedenktag bzw. Arbeitstag. Reihenfolge und Daten für ${data.year}.</p><div class="chks holCols">${hol}</div>
+        <div class="btnrow" style="margin-top:12px;align-items:center"><label class="inl" style="margin-right:0">Bundesland
+          <select id="blSel2">${Object.entries(C.BUNDESLAENDER).map(([k, v]) => `<option value="${k}"${k === p.bundesland ? ' selected' : ''}>${v}</option>`).join('')}</select></label></div>
+        <p class="small">Beim Wechsel des Bundeslands werden die <b>Schulferien</b> und die <b>gesetzlichen Feiertage</b> automatisch angepasst. Heiligabend, Silvester und Rosenmontag bleiben, wie du sie eingestellt hast. Wechselst du zurück, gilt wieder deine frühere Auswahl für dieses Bundesland.</p></section>
+      <section class="card"><h3>Arbeitstage</h3><div class="chks c4">${wd}</div></section>
+      <section class="card"><h3>Farben</h3><div class="chks c4">${col}</div></section>
+      <section class="card"><h3>Abwesenheitsgründe</h3><p class="small">Der erste Grund wird vom Urlaubsanspruch abgezogen. Umbenennen ändert auch die vorhandenen Einträge.</p>
+        <div class="grid4">${p.reasons.map((r, i) => `<input data-reason="${i}" value="${esc(r)}">`).join('')}</div></section>
+      <section class="card"><h3>Daten sichern und übertragen</h3>
+        <p class="note sm"><b>💾 Deine Einträge liegen nur in diesem Browser auf diesem Gerät.</b> Auf anderen Geräten (Handy, anderer PC, Android-App) ist der Kalender leer, bis du dort deine Daten importierst. Mit „Daten exportieren“ erhältst du eine Datei, die du auf dem anderen Gerät mit „Daten importieren“ einliest. Sie ist zugleich deine Sicherung – exportiere am besten nach größeren Änderungen.</p>
+        <p class="small" id="bkInfo">${backupText()}</p>
+        <div class="btnrow"><button class="btn primary" id="dExp">Daten exportieren</button><button class="btn" id="dImp">Daten importieren</button><input type="file" id="dFile" accept=".json,application/json" hidden>
+        <button class="btn danger" id="dReset">Alles löschen</button></div></section>
+      <p class="small muted">Jahreskalender Web ${APP_VERSION} · <a href="datenschutz.html" target="_blank" rel="noopener">Datenschutz</a></p>`;
+    const set = (id, fn) => { $(id).onchange = e => { fn(e.target.value.trim()); commit(); }; };
+    set('#pName', v => p.name = v || 'Profil'); set('#pTitle', v => p.title = v); set('#pLeg1', v => p.legend[0] = v); set('#pLeg2', v => p.legend[1] = v);
+    $$('[data-show]').forEach(c => c.onchange = () => { p.show[c.dataset.show] = c.checked; commit(); });
+    $$('[data-hol]').forEach(c => c.onchange = () => { p.holidays[c.dataset.hol] = c.checked; commit(); });
+    // Bundesland wählen: Schulferien und gesetzliche Feiertage werden direkt umgestellt
+    $('#blSel2').onchange = e => changeBundesland(e.target.value);
+    $$('[data-wd]').forEach(c => c.onchange = () => { p.weekdays[+c.dataset.wd] = c.checked; commit(); });
+    $$('[data-col]').forEach(c => c.onchange = () => { p.colors[c.dataset.col] = c.value; commit(); });
+    $$('[data-reason]').forEach(c => c.onchange = () => {
+      const i = +c.dataset.reason, old = p.reasons[i], nv = c.value.trim();
+      if (!nv && i === 0) { c.value = old; return toast('Der erste Grund darf nicht leer sein.', true); }
+      p.reasons[i] = nv; p.persons.forEach(pp => pp.entries.forEach(e => { if (e.reason === old) e.reason = nv || p.reasons[0]; })); commit('Gespeichert.');
+    });
+    $('#pNew').onclick = () => { const n = prompt('Name des neuen Profils:', 'Neues Profil'); if (!n) return; const np = newProfile(n); np.bundesland = prof().bundesland; np.holidays = defaultHolidays(np.bundesland); np.holidaysBl = true; data.profiles.push(np); data.activeProfile = np.id; commit('Profil angelegt.'); };
+    $('#pCopy').onclick = () => { const np = JSON.parse(JSON.stringify(p)); np.id = 'p' + Date.now().toString(36); np.name = p.name + ' (Kopie)'; data.profiles.push(np); data.activeProfile = np.id; commit('Profil kopiert.'); };
+    $('#pDel').onclick = () => { if (!confirmBox('Profil „' + p.name + '“ mit allen Einträgen löschen?')) return; const bf = JSON.stringify(data); data.profiles = data.profiles.filter(x => x !== p); data.activeProfile = data.profiles[0].id; commitUndo('Profil gelöscht.', bf); };
+    $('#dExp').onclick = exportData;
+    $('#dImp').onclick = () => $('#dFile').click();
+    $('#dFile').onchange = e => { importData(e.target.files[0]); e.target.value = ''; };
+    $('#dReset').onclick = () => safetyDialog('Alles löschen?', '<b>Alle Profile und Einträge in diesem Browser werden gelöscht.</b> Das lässt sich nicht rückgängig machen.', 'Löschen',
+      () => { data = normalize(null); ferienUser = {}; store(KEY_FERIEN, ferienUser); commit('Alles gelöscht.'); });
+  }
+  function backupText() {
+    if (!backup.last) return 'Letzte Sicherung: in diesem Browser noch keine.';
+    const d = new Date(backup.last), days = Math.floor((Date.now() - backup.last) / 864e5);
+    return 'Letzte Sicherung: ' + d.toLocaleDateString('de-DE') + ', ' + d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) + ' Uhr'
+      + (days > 0 ? ' (vor ' + days + (days === 1 ? ' Tag)' : ' Tagen)') : ' (heute)') + (backup.changes ? ' · seitdem ' + backup.changes + (backup.changes === 1 ? ' Änderung' : ' Änderungen') : ' · seitdem nichts geändert');
+  }
+  // Vor Import und „Alles löschen“: Sicherung anbieten (eigener Dialog statt Browser-Abfrage)
+  function safetyDialog(title, msg, actLabel, act) {
+    const dlg = $('#dlg');
+    returnToDay = null;
+    $('#dlgTitle').textContent = title;
+    $('#dlgBody').innerHTML = `<p>${msg}</p><p class="small">${esc(backupText())}</p>`;
+    $('#dlgFoot').innerHTML = `<button class="btn" id="dlgCancel">Abbrechen</button><span class="sp"></span><button class="btn danger" id="sfNo">${esc(actLabel)} ohne Sicherung</button><button class="btn primary" id="dlgOk">Erst sichern, dann ${esc(actLabel.toLowerCase())}</button>`;
+    $('#dlgCancel').onclick = () => dlg.close();
+    $('#sfNo').onclick = () => { dlg.close(); act(); };
+    $('#dlgOk').onclick = () => { exportData(); dlg.close(); setTimeout(act, 400); };
+    dlg.showModal();
+  }
+  function download(name, blob) {
+    // In der Android-App: Datei über die App-Schnittstelle in Download/Jahreskalender speichern
+    if (window.AndroidApp && window.AndroidApp.saveFile) {
+      const r = new FileReader();
+      r.onload = () => window.AndroidApp.saveFile(name, blob.type || 'application/octet-stream', String(r.result).split(',')[1]);
+      r.readAsDataURL(blob);
+      return;
+    }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  }
+  function exportData() {
+    const t = new Date(), stamp = t.getFullYear() + String(t.getMonth() + 1).padStart(2, '0') + String(t.getDate()).padStart(2, '0');
+    const out = Object.assign({}, data, { ferienUser, exportiert: t.toISOString() });
+    download('Jahreskalender_Sicherung_' + stamp + '.json', new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' }));
+    backup.last = Date.now(); backup.changes = 0; backup.snooze = 0; store(KEY_BACKUP, backup);
+    if (ui.tab === 'kalender') render();
+    if ($('#bkInfo')) $('#bkInfo').textContent = backupText();
+  }
+  // Hinweis, wenn für das angezeigte Jahr keine Schulferien vorhanden sind
+  const ferienFehler = {};
+  function ferienHint() {
+    const p = prof();
+    if (p.show.ferien === false) return '';
+    const f = (ferienAll()[p.bundesland] || {})[data.year];
+    if (f && Object.values(f).some(Boolean)) return '';
+    const bl = C.BUNDESLAENDER[p.bundesland] || p.bundesland;
+    return `<div class="note bkHint"><b>🎒 Für ${data.year} sind noch keine Schulferien für ${esc(bl)} vorhanden.</b>
+      ${ferienFehler[p.bundesland] ? 'Das automatische Laden aus dem Internet hat nicht geklappt – vielleicht besteht gerade keine Verbindung.' : 'Sie werden aus dem Internet geladen, sobald eine Verbindung besteht. Für weit entfernte Jahre sind sie oft noch nicht veröffentlicht.'}
+      <div class="bkBtns"><button class="btn primary sm" id="fhLoad">Jetzt laden</button><button class="btn sm" id="fhEdit">Von Hand eintragen</button></div></div>`;
+  }
+  function backupHint() {
+    const DAY = 864e5, now = Date.now(), p = prof();
+    const has = data.profiles.some(x => x.birthdays.length + x.termine.length + x.persons.length > 0);
+    if (!has || !backup.changes || (backup.snooze || 0) > now) return '';
+    if (backup.last && now - backup.last < 30 * DAY) return '';
+    const seit = backup.last ? 'Deine letzte Sicherung ist ' + Math.floor((now - backup.last) / DAY) + ' Tage her.' : 'Für diesen Browser ist noch keine Sicherung vermerkt.';
+    return `<div class="note bkHint"><b>💾 ${seit}</b> Deine Einträge liegen nur in diesem Browser. Eine Sicherungsdatei schützt vor Datenverlust und bringt den Kalender auf andere Geräte.
+      <div class="bkBtns"><button class="btn primary sm" id="bkNow">Jetzt sichern</button><button class="btn sm" id="bkLater">Später erinnern</button></div></div>`;
+  }
+  function importData(file) {
+    if (!file) return;
+    const r = new FileReader();
+    r.onload = () => {
+      try {
+        const d = JSON.parse(r.result);
+        if (!d || !Array.isArray(d.profiles)) throw new Error('keine Kalenderdaten');
+        const n = d.profiles.length;
+        safetyDialog('Daten importieren?', 'Die Datei „' + esc(file.name) + '“ enthält ' + n + (n === 1 ? ' Profil' : ' Profile') + (d.exportiert ? ' (gesichert am ' + esc(new Date(d.exportiert).toLocaleDateString('de-DE')) + ')' : '') + '. <b>Die aktuellen Daten in diesem Browser werden dadurch ersetzt.</b>', 'Importieren', () => {
+          if (d.ferienUser) { ferienUser = d.ferienUser; store(KEY_FERIEN, ferienUser); }
+          delete d.ferienUser; delete d.exportiert;
+          data = normalize(d); commit('Daten importiert.');
+        });
+      } catch (e) { toast('Import nicht möglich: ' + e.message, true); }
+    };
+    r.readAsText(file, 'utf-8');
+  }
+
+  // ---------------------------------------------------------------- PDF
+  function openPdfDialog() {
+    const dlg = $('#dlg');
+    $('#dlgTitle').textContent = 'PDF erstellen';
+    const sizes = [['a4', 'DIN A4'], ['a3', 'DIN A3'], ['a2', 'DIN A2'], ['a1', 'DIN A1'], ['a0', 'DIN A0']];
+    $('#dlgBody').innerHTML = `
+      <label class="fld"><span>Papiergröße</span><select id="pdfSize">${sizes.map(([k, v]) => `<option value="${k}"${ui.pdfSize === k ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
+      <label class="fld"><span>Aufteilung</span><select id="pdfLayout">
+        <option value="year"${ui.pdfLayout === 'year' ? ' selected' : ''}>Ganzes Jahr auf 1 Seite (quer)</option>
+        <option value="half"${ui.pdfLayout === 'half' ? ' selected' : ''}>2 Seiten, je ein Halbjahr (hoch) – größere Schrift</option></select></label>
+      <label class="chk"><input type="checkbox" id="pdfNotes"${ui.pdfComments !== false ? ' checked' : ''}><span>Kommentare an Urlaubsbalken und Ferienstreifen (Maus darüber, im Adobe Reader; nicht im Druck)</span></label>
+      <p class="small" id="pdfHint"></p>`;
+    const hint = () => {
+      const s = $('#pdfSize').value, l = $('#pdfLayout').value;
+      $('#pdfHint').textContent = s === 'a4' && l === 'year' ? 'Hinweis: Auf A4 wird die Schrift beim ganzen Jahr sehr klein. Für A4 ist „2 Seiten, je ein Halbjahr“ besser lesbar.'
+        : 'Das PDF besteht aus Vektorgrafik und ist in jeder Größe gestochen scharf. Beim Drucken „Tatsächliche Größe“ bzw. „100 %“ wählen.';
+    };
+    $('#pdfSize').onchange = hint; $('#pdfLayout').onchange = hint; hint();
+    $('#dlgFoot').innerHTML = '<span class="sp"></span><button class="btn" id="dlgCancel">Abbrechen</button><button class="btn primary" id="dlgOk">PDF erstellen</button>';
+    $('#dlgCancel').onclick = () => dlg.close();
+    $('#dlgOk').onclick = () => {
+      ui.pdfSize = $('#pdfSize').value; ui.pdfLayout = $('#pdfLayout').value; ui.pdfComments = $('#pdfNotes').checked; saveUI();
+      try {
+        const doc = window.KalenderPDF.createPDF(Y, prof(), { size: ui.pdfSize, layout: ui.pdfLayout, comments: ui.pdfComments !== false });
+        const name = 'Jahreskalender_' + data.year + '_' + prof().name.replace(/[^\wäöüÄÖÜß-]+/g, '_') + '_' + ui.pdfSize.toUpperCase() + '.pdf';
+        download(name, doc.output('blob'));
+        dlg.close(); toast('PDF erstellt: ' + name);
+      } catch (e) { console.error(e); toast('PDF konnte nicht erstellt werden: ' + e.message, true); }
+    };
+    dlg.showModal();
+  }
+
+  // ---------------------------------------------------------------- Ablauf
+  // ---------------------------------------------------------------- Hilfe / Handbuch
+  const FEATURES = [
+    ['📄', 'PDF von A4 bis A0', 'Gestochen scharf in jeder Größe – ganzes Jahr auf einer Seite oder zwei Halbjahre mit größerer Schrift.'],
+    ['🏖️', 'Urlaubsplaner', 'Bis zu 8 Personen mit farbigen Balken. Urlaubstage werden nur an Arbeitstagen gezählt, Rest wird angezeigt.'],
+    ['🎒', 'Schulferien automatisch', 'Für alle 16 Bundesländer, werden selbst aus dem Internet nachgeladen.'],
+    ['🎉', 'Feiertage je Bundesland', 'Gesetzliche Feiertage werden passend zum Bundesland als frei markiert, dazu Fest- und Gedenktage.'],
+    ['🎂', 'Geburtstage mit Alter', 'Das Alter wird jedes Jahr automatisch ausgerechnet und hinter den Namen geschrieben.'],
+    ['💬', 'Kommentare im PDF', 'Maus über einen Urlaubsbalken oder Ferienstreifen: Name, Anlass, Anzahl Tage und Zeitraum erscheinen.'],
+    ['🌙', 'Mond, Jahreszeiten, KW', 'Mondphasen, Jahreszeitenbeginn mit Uhrzeit, Sommerzeit und Kalenderwochen – alles berechnet.'],
+    ['👥', 'Mehrere Profile', 'Z. B. ein privater und ein öffentlicher Kalender mit eigenen Einträgen und Einstellungen.'],
+    ['📴', 'Funktioniert offline', 'Einmal geöffnet, läuft die App auch ohne Internet. Deine Daten bleiben auf deinem Gerät.']
+  ];
+  function renderHilfe() {
+    const go = (tab, label, sub) => `<button class="btn sm" data-go="${tab}"${sub ? ` data-sub="${sub}"` : ''}>${label} →</button>`;
+    $('#main').innerHTML = `
+      <section class="card hero"><h2>Willkommen im Jahreskalender</h2>
+        <p>Dein Jahr auf einen Blick: Feiertage, Schulferien, Geburtstage, Termine und Urlaub – am Bildschirm und als PDF zum Aufhängen.</p></section>
+      <div class="note"><b>💾 Wichtig: Deine Daten liegen nur auf diesem Gerät.</b>
+        <p>Was du einträgst, wird nur in diesem Browser gespeichert – nicht im Internet. Auf dem Handy, einem anderen PC oder in einem anderen Browser ist der Kalender deshalb zunächst leer.
+        Um deine Daten dort zu nutzen, musst du sie hier <b>exportieren</b> und auf dem anderen Gerät <b>importieren</b>. Die Export-Datei ist gleichzeitig deine Sicherung, falls die Browserdaten einmal gelöscht werden.</p>
+        ${go('einstellungen', 'Jetzt exportieren')}</div>
+      <h3 class="hTitle">Das kann dein Jahreskalender</h3>
+      <div class="feat">${FEATURES.map(([i, t, s]) => `<div class="fcard"><span class="fi">${i}</span><b>${t}</b><p>${s}</p></div>`).join('')}</div>
+
+      <h3 class="hTitle">In 5 Schritten zum fertigen Kalender</h3>
+      <ol class="steps">
+        <li><b>Bundesland wählen.</b> Schulferien und gesetzliche Feiertage stellen sich dann von selbst ein. ${go('einstellungen', 'Einstellungen')}</li>
+        <li><b>Geburtstage und Termine eintragen.</b> Unter „Eingaben“ oder einfach im Kalender auf einen Tag tippen. ${go('eingaben', 'Geburtstage', 'geburtstage')}</li>
+        <li><b>Urlaub planen.</b> Personen mit Urlaubsanspruch anlegen und Abwesenheiten eintragen. ${go('eingaben', 'Abwesenheit', 'abwesenheit')}</li>
+        <li><b>PDF erstellen.</b> Oben auf den gelben Knopf „PDF“ – Größe und Aufteilung wählen, fertig. <button class="btn sm" id="hPdf">PDF →</button></li>
+        <li><b>Daten sichern.</b> Unter Einstellungen → „Daten exportieren“. Mit dieser Datei holst du deinen Kalender auch auf andere Geräte (dort „Daten importieren“). ${go('einstellungen', 'Einstellungen')}</li>
+      </ol>
+
+      <h3 class="hTitle">Die Bereiche der App</h3>
+      <div class="hsec">
+        <details open><summary>📅 Kalender</summary>
+          <p>Zeigt das ganze Jahr (12 Spalten) oder einen Monat – am Handy ist die Monatsansicht praktischer. Mit ‹ und › oben wechselst du das Jahr, „📍 Heute“ springt zum heutigen Tag. Am PC findest du rechts in der Reiterzeile die Umschaltung Jahr/Monat und die Zahl der Arbeits- und freien Tage.</p>
+          <p><b>Auf einen Tag tippen</b> zeigt alle Einträge des Tages. Dort kannst du direkt einen Termin, Geburtstag oder eine Abwesenheit für diesen Tag anlegen.</p>
+          <p>Farben: <span class="sw" style="background:var(--sat)"></span> Samstag/freier Wochentag, <span class="sw" style="background:var(--sun)"></span> Sonntag, <span class="sw" style="background:var(--hol)"></span> freier Feiertag, <span class="sw" style="background:var(--fer)"></span> grüner Streifen am rechten Rand = Schulferien, farbige Balken = Abwesenheiten. Ein * vor dem Feiertag bedeutet arbeitsfrei.</p>
+          <p>Passt ein Eintrag nicht in die Zelle, wird die Schrift automatisch kleiner.</p></details>
+        <details><summary>🏖️ Urlaub</summary>
+          <p>Unter <b>Eingaben → Abwesenheit</b> steht je Person die Übersicht: Urlaubsanspruch, genommene Tage, Resturlaub und alle Abwesenheiten mit der Zahl der Tage. Gezählt werden nur Arbeitstage – Wochenenden und freie Feiertage nicht. Mit „Drucken“ bekommst du die Übersicht auf Papier.</p>
+          <p>Unten im Kalender steht hinter jedem Namen z. B. „16/30“ = 16 von 30 Urlaubstagen genommen.</p></details>
+        <details><summary>✏️ Eingaben</summary>
+          <p><b>Geburtstage:</b> Name und Geburtsdatum mit Jahr – das Alter wird jedes Jahr neu berechnet. Mit „Kurzname“ legst du fest, was im Kalender steht.</p>
+          <p><b>Termine:</b> einmalig oder jährlich, auch über mehrere Tage (z. B. „Ramadan“ oder eine Messe). Die Art „freier Tag“ macht z. B. Brückentage arbeitsfrei, „Arbeitstag“ das Gegenteil.</p>
+          <p><b>Abwesenheit:</b> Personen mit Farbe und Urlaubsanspruch anlegen, dann Zeiträume mit Grund (Urlaub, Gleittage, Sonderurlaub, Krank) und optional einem Kommentar wie „Dubai“ eintragen.</p>
+          <p><b>Schulferien:</b> werden automatisch geladen. Hier kannst du sie für ein Bundesland neu laden oder prüfen.</p>
+          <p>Sortieren kannst du nach Datum (Jahr, Monat, Tag), nach Tag im Jahr oder nach Name.</p></details>
+        <details><summary>⚙️ Einstellungen</summary>
+          <p>Bundesland, welche Feiertage frei sind, was im Kalender erscheint, Arbeitstage, Farben, Überschrift und Legende. Außerdem Profile anlegen und deine Daten sichern.</p></details>
+        <details><summary>📄 PDF</summary>
+          <p><b>Ganzes Jahr</b> passt auf eine Seite quer, <b>zwei Halbjahre</b> auf zwei Seiten hoch mit größerer Schrift. Das PDF ist eine Vektorgrafik: Es bleibt auch in DIN A0 gestochen scharf und ist in A4 noch lesbar.</p>
+          <p><b>Kommentare:</b> Fährst du im Adobe Reader oder in Chrome mit der Maus über einen Urlaubsbalken oder Ferienstreifen, erscheinen die Details. Beim Ausdruck sind sie unsichtbar.</p></details>
+      </div>
+
+      <h3 class="hTitle">Häufige Fragen</h3>
+      <div class="hsec">
+        <details><summary>Wo sind meine Daten gespeichert?</summary><p>Nur in diesem Browser auf diesem Gerät. Niemand sonst sieht sie – auch nicht, wenn du den Link weitergibst. Andere bekommen einen leeren Kalender.</p></details>
+        <details><summary>Wie sichere ich meine Daten?</summary><p>Unter Einstellungen → „Daten exportieren“. Du erhältst eine Datei, die du aufbewahren solltest. <b>Wichtig:</b> Wenn du die Browserdaten löschst, sind die Einträge sonst weg. ${go('einstellungen', 'Zur Sicherung')}</p></details>
+        <details><summary>Wie bekomme ich meine Daten aufs Handy oder einen anderen PC?</summary><p>Am alten Gerät exportieren, die Datei aufs neue Gerät bringen (z. B. per E-Mail) und dort unter Einstellungen → „Daten importieren“ einlesen.</p></details>
+        <details><summary>Die Schulferien fehlen.</summary><p>Sie werden aus dem Internet geladen, sobald du online bist. Für weit entfernte Jahre sind sie oft noch nicht veröffentlicht. Unter Eingaben → Schulferien kannst du sie neu laden.</p></details>
+        <details><summary>Nach einem Update sieht alles gleich aus.</summary><p>Am PC einmal <b>Strg + F5</b> drücken, am Handy die App schließen und neu öffnen. Die Versionsnummer steht unten in den Einstellungen.</p></details>
+        <details><summary>Kann ich die App installieren?</summary><p>Ja. In Chrome oder Edge oben in der Adresszeile auf „Installieren“ klicken, am Handy im Menü „Zum Startbildschirm hinzufügen“. Für Android gibt es außerdem die App.</p></details>
+      </div>
+      <p class="small muted">Jahreskalender Web ${APP_VERSION} · <a href="datenschutz.html" target="_blank" rel="noopener">Datenschutz</a></p>`;
+    $$('[data-go]', $('#main')).forEach(b => b.onclick = () => { ui.tab = b.dataset.go; if (b.dataset.sub) ui.sub = b.dataset.sub; saveUI(); render(); window.scrollTo(0, 0); });
+    $('#hPdf').onclick = openPdfDialog;
+  }
+  // Begrüßung beim allerersten Start: Bundesland gleich hier wählen
+  function welcomeDialog() {
+    const dlg = $('#dlg'), p = prof();
+    $('#dlgTitle').textContent = 'Willkommen im Jahreskalender 👋';
+    $('#dlgBody').innerHTML = `<p>Schön, dass du da bist! Zwei Angaben, dann ist dein Kalender fertig eingerichtet:</p>
+      <label class="fld"><span>Dein Bundesland</span><select id="wBl">${Object.entries(C.BUNDESLAENDER).map(([k, v]) => `<option value="${k}"${k === p.bundesland ? ' selected' : ''}>${v}</option>`).join('')}</select>
+        <small>Schulferien und gesetzliche Feiertage stellen sich danach von selbst ein.</small></label>
+      <label class="fld"><span>Überschrift deines Kalenders</span><input id="wTitle" value="${esc(p.title)}"><small>Z. B. „Familie Muster“. Die Jahreszahl kommt automatisch dazu.</small></label>
+      <ul class="wlist"><li>📅 Auf einen Tag tippen, um etwas einzutragen</li><li>🏖️ Urlaub für bis zu 8 Personen planen</li><li>📄 Mit „PDF“ den Kalender in A4 bis A0 erzeugen</li><li>❓ Das Handbuch findest du jederzeit oben unter „?“</li></ul>
+      <p class="note sm"><b>💾 Gut zu wissen:</b> Deine Einträge werden nur auf diesem Gerät gespeichert. Um sie auf dem Handy oder einem anderen PC zu nutzen oder zu sichern, exportiere sie unter Einstellungen → „Daten exportieren“ und importiere die Datei auf dem anderen Gerät.</p>`;
+    $('#dlgFoot').innerHTML = '<button class="btn" id="wHelp">Handbuch ansehen</button><span class="sp"></span><button class="btn primary" id="wOk">Los geht’s</button>';
+    const apply = () => {
+      const bl = $('#wBl').value;
+      p.title = $('#wTitle').value.trim() || 'Jahreskalender';
+      if (bl !== p.bundesland) { p.bundesland = bl; p.holidays = C.holidaysForState(bl, p.holidays); }
+      ui.welcomed = true; saveUI(); dlg.close(); commit(); autoFerien();
+    };
+    $('#wOk').onclick = apply;
+    $('#wHelp').onclick = () => { apply(); ui.tab = 'hilfe'; saveUI(); render(); };
+    dlg.showModal();
+  }
+
+  // Nur Ansicht gewechselt (Jahr, Profil): speichern, aber nicht als Änderung für die Sicherungs-Erinnerung zählen
+  function viewChange() { save(); rebuild(); render(); autoFerien(); }
+  function commit(msg) { backup.changes = (backup.changes || 0) + 1; store(KEY_BACKUP, backup); save(); rebuild(); render(); if (msg) toast(msg); }
+  // breite Tabellen am Handy seitlich scrollbar machen statt abzuschneiden (auch bei Teil-Neuaufbau)
+  function wrapTables() {
+    $$('table.tbl', $('#main')).forEach(t => { if (!t.parentElement.classList.contains('tblWrap')) { const w = document.createElement('div'); w.className = 'tblWrap'; t.before(w); w.append(t); } });
+  }
+  new MutationObserver(wrapTables).observe($('#main'), { childList: true, subtree: true });
+  function render() {
+    $('#tabTools').innerHTML = '';
+    renderHeader();
+    document.body.dataset.tab = ui.tab;
+    try {
+      (({ kalender: renderKalender, eingaben: renderEingaben, einstellungen: renderEinstellungen, hilfe: renderHilfe })[ui.tab] || renderKalender)();
+    } catch (e) {
+      // Notfall-Anzeige: Daten bleiben erhalten und lassen sich sichern, statt einer leeren Seite
+      console.error(e);
+      $('#main').innerHTML = `<section class="card note"><b>⚠️ Beim Anzeigen ist ein Fehler aufgetreten.</b>
+        <p>Deine Daten sind nicht verloren. Sichere sie bitte zuerst und melde den Fehler mit diesem Text:<br><code>${esc(e.message)}</code></p>
+        <button class="btn primary" id="errExp">Daten exportieren</button> <button class="btn" id="errHome">Zum Kalender</button></section>`;
+      $('#errExp').onclick = exportData;
+      $('#errHome').onclick = () => { ui.tab = 'kalender'; saveUI(); location.reload(); };
+    }
+  }
+  // Android-App: Zurück-Taste und Drucken
+  window.__androidBack = function () {
+    const dlg = $('#dlg');
+    if (dlg.open) { dlg.close(); return true; }
+    if (ui.tab !== 'kalender') { ui.tab = 'kalender'; saveUI(); render(); window.scrollTo(0, 0); return true; }
+    return false;
+  };
+  if (window.AndroidApp && window.AndroidApp.print) window.print = () => window.AndroidApp.print(document.title);
+
+  function init() {
+    $$('.tabs > button').forEach(b => b.onclick = () => { if (ui.tab !== b.dataset.tab) ui.q2 = ''; ui.tab = b.dataset.tab; saveUI(); render(); window.scrollTo(0, 0); });
+    $('#yPrev').onclick = () => { data.year--; viewChange(); };
+    $('#yNext').onclick = () => { data.year++; viewChange(); };
+    $('#profileSel').onchange = e => { data.activeProfile = e.target.value; viewChange(); };
+    $('#btnPdf').onclick = openPdfDialog;
+    $('#btnToday').onclick = goToday;
+    $('#btnHelp').onclick = () => { ui.tab = 'hilfe'; saveUI(); render(); window.scrollTo(0, 0); };
+    // Beim Start immer den Kalender mit dem heutigen Tag zeigen (Jahres- oder Monatsansicht bleibt wie zuletzt gewählt)
+    const t = new Date();
+    ui.tab = 'kalender'; ui.month = t.getMonth() + 1; saveUI();
+    if (data.year !== t.getFullYear()) { data.year = t.getFullYear(); save(); }
+    jumpToday = 'start';
+    rebuild(); render(); autoFerien();
+    if (firstStart && !ui.welcomed) setTimeout(welcomeDialog, 200);
+    // Schnellzugriff "PDF erstellen" aus dem Startmenü / App-Symbol
+    if (/[?&]aktion=pdf\b/.test(location.search)) setTimeout(openPdfDialog, 300);
+  }
+  // fehlende Ferien (auch Weihnachtsferien des Vorjahres) einmal pro Sitzung still nachladen
+  const tried = {};
+  function autoFerien() {
+    const p = prof(), bl = p.bundesland, fa = (ferienAll()[bl] || {});
+    const need = [data.year - 1, data.year].some(y => !fa[y] || !fa[y].Weihnachtsferien);
+    const key = bl + data.year;
+    if (need && !tried[key] && navigator.onLine !== false && p.show.ferien !== false) { tried[key] = 1; loadFerien(bl, data.year - 1, data.year + 1, false); }
+  }
+  document.addEventListener('DOMContentLoaded', init);
+})();
